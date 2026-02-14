@@ -942,25 +942,282 @@ def main(log_level: str) -> int:
     )
     
     try:
-        app = create_app()
+        # Run as stdio MCP server using FastMCP
+        from fastmcp import FastMCP
         
-        logger.info(f"Starting FHIR MCP server on {MCP_HOST}:{MCP_PORT}")
+        logger.info(f"Starting FHIR MCP server in stdio mode")
         logger.info(f"FHIR Server: {FHIR_BASE_URL}")
         logger.info("MCP Protocol: 2024-11-05")
         
+        # Create FastMCP server
+        mcp = FastMCP("FHIR MCP Server")
+        
+        @mcp.tool()
+        async def get_capabilities() -> Dict[str, Any]:
+            """Get FHIR server capabilities and server information"""
+            result = await get_capabilities_impl()
+            return result
+        
+        @mcp.tool()
+        async def get_tool_config(toolUse: str = 'fhir') -> Dict[str, Any]:
+            """Get tool configuration for AI agents"""
+            result = await get_tool_config_impl(toolUse)
+            return result
+        
+        @mcp.tool()
+        async def get_patient_comprehensive_data(patient_id: str) -> Dict[str, Any]:
+            """Get comprehensive patient data for AI assessment"""
+            result = await get_patient_comprehensive_data_impl(patient_id)
+            return result
+        
+        @mcp.tool()
+        async def search_fhir_resources(type: str, searchParam: Dict[str, str]) -> Dict[str, Any]:
+            """Search FHIR resources"""
+            result = await search_impl(type, searchParam)
+            return result
+        
+        @mcp.tool()
+        async def read_fhir_resource(type: str, id: str) -> Dict[str, Any]:
+            """Read a specific FHIR resource by ID"""
+            result = await read_impl(type, id)
+            return result
+        
         # Run the server
-        uvicorn.run(
-            app,
-            host=MCP_HOST,
-            port=MCP_PORT,
-            log_level=log_level.lower()
-        )
+        mcp.run()
         
     except Exception as ex:
         logger.error(f"Failed to start FHIR MCP server: {ex}", exc_info=True)
         return 1
     
     return 0
+
+# Implementations
+async def get_capabilities_impl() -> Dict[str, Any]:
+    """Implementation for get_capabilities"""
+    try:
+        client = await create_fhir_client()
+        capability_statement = await client.resources("CapabilityStatement").search().fetch()
+        capabilities = {}
+        if capability_statement.get("entry"):
+            cap_resource = capability_statement["entry"][0].get("resource", {})
+            capabilities = {
+                "software": cap_resource.get("software", {"name": "FHIR Server"}),
+                "fhirVersion": cap_resource.get("fhirVersion", "R4"),
+                "format": cap_resource.get("format", ["application/fhir+json"]),
+                "rest": cap_resource.get("rest", []),
+                "status": cap_resource.get("status", "active")
+            }
+        else:
+            capabilities = {
+                "software": {"name": "FHIR Server"},
+                "fhirVersion": "R4",
+                "format": ["application/fhir+json"],
+                "status": "active"
+            }
+        return {
+            "capabilities": capabilities,
+            "server_info": {
+                "base_url": FHIR_BASE_URL,
+                "mcp_server": "FHIR MCP Server v1.0.0",
+                "connection_time": datetime.now().isoformat()
+            }
+        }
+    except Exception as ex:
+        logger.warning(f"Could not get full capabilities, using fallback: {ex}")
+        return {
+            "capabilities": {
+                "software": {"name": "FHIR Server"},
+                "fhirVersion": "R4",
+                "format": ["application/fhir+json"],
+                "status": "active"
+            },
+            "server_info": {
+                "base_url": FHIR_BASE_URL,
+                "mcp_server": "FHIR MCP Server v1.0.0",
+                "connection_time": datetime.now().isoformat(),
+                "note": "Limited capabilities due to server access restrictions"
+            }
+        }
+
+async def get_tool_config_impl(toolUse: str = 'fhir') -> Dict[str, Any]:
+    """Implementation for get_tool_config"""
+    if toolUse in TOOL_USE_CONFIG:
+        return {
+            "toolUse": toolUse,
+            "config": TOOL_USE_CONFIG[toolUse],
+            "server": {
+                "name": "FHIR MCP Server",
+                "version": "2.0.0",
+                "fhir_version": "R4",
+                "base_url": FHIR_BASE_URL
+            }
+        }
+    else:
+        return {"error": f"Tool configuration not found for: {toolUse}"}
+
+async def get_patient_comprehensive_data_impl(patient_id: str) -> Dict[str, Any]:
+    """Implementation for get_patient_comprehensive_data"""
+    logger.info(f"Comprehensive data request for patient {patient_id}")
+    try:
+        client = await create_fhir_client()
+        
+        if client is None:
+            logger.error("FHIR client not available")
+            return {"error": f"Cannot connect to FHIR server {FHIR_BASE_URL}"}
+        
+        patient_bundle = await client.resources("Patient").search(_id=patient_id).fetch()
+        
+        if isinstance(patient_bundle, list):
+            if patient_bundle:
+                patient = patient_bundle[0]
+                logger.info(f"Found patient {patient_id} from list response")
+            else:
+                logger.warning(f"Patient {patient_id} not found - empty list")
+                return {"error": f"Patient {patient_id} not found in FHIR server."}
+        else:
+            processed_patient_bundle = await process_bundle_entries(patient_bundle)
+            if processed_patient_bundle.get("entry") and len(processed_patient_bundle["entry"]) > 0:
+                patient = processed_patient_bundle["entry"][0]
+                logger.info(f"Found patient {patient_id} from bundle response")
+            else:
+                logger.warning(f"Patient {patient_id} not found - empty bundle")
+                return {"error": f"Patient {patient_id} not found in FHIR server."}
+        
+        observations = await client.resources("Observation").search(patient=f"Patient/{patient_id}").fetch()
+        conditions = await client.resources("Condition").search(patient=f"Patient/{patient_id}").fetch()
+        
+        patient_name = ""
+        names = patient.get("name", [])
+        if names:
+            name_parts = []
+            for name in names:
+                given = name.get("given", [])
+                family = name.get("family", "")
+                if given:
+                    name_parts.extend(given)
+                if family:
+                    name_parts.append(family)
+            patient_name = " ".join(name_parts)
+        
+        address = ""
+        addresses = patient.get("address", [])
+        if addresses:
+            addr = addresses[0]
+            addr_parts = []
+            if addr.get("line"):
+                addr_parts.extend(addr.get("line"))
+            if addr.get("city"):
+                addr_parts.append(addr.get("city"))
+            if addr.get("state"):
+                addr_parts.append(addr.get("state"))
+            if addr.get("postalCode"):
+                addr_parts.append(addr.get("postalCode"))
+            address = ", ".join(addr_parts)
+        
+        phone = ""
+        telecoms = patient.get("telecom", [])
+        for telecom in telecoms:
+            if telecom.get("system") == "phone" and telecom.get("value"):
+                phone = telecom.get("value")
+                break
+        
+        obs_processed = await process_bundle_entries(observations)
+        cond_processed = await process_bundle_entries(conditions)
+        obs_count = len(obs_processed.get("entry", []))
+        cond_count = len(cond_processed.get("entry", []))
+        
+        return {
+            "patient_id": patient.get('id'),
+            "name": patient_name,
+            "gender": patient.get('gender', 'Unknown'),
+            "birth_date": patient.get('birthDate', 'Unknown'),
+            "active": patient.get('active', True),
+            "address": address or 'Not provided',
+            "phone": phone or 'Not provided',
+            "observations_count": obs_count,
+            "conditions_count": cond_count,
+            "status": "Successfully retrieved patient data from FHIR server"
+        }
+        
+    except Exception as ex:
+        logger.error(f"Failed to get comprehensive patient data for {patient_id}: {ex}")
+        return {"error": f"Failed to retrieve patient {patient_id}: {str(ex)}"}
+
+async def search_impl(type: str, searchParam: Dict[str, str]) -> Dict[str, Any]:
+    """Implementation for search"""
+    try:
+        client = await create_fhir_client()
+        
+        if not type:
+            return {"error": "Resource type is required for search"}
+        
+        if client is None:
+            logger.error("FHIR client not available")
+            return {"error": f"Cannot connect to FHIR server {FHIR_BASE_URL}"}
+        
+        logger.info(f"Searching for {type} with parameters: {searchParam}")
+        
+        resources = await client.resources(type).search(**searchParam).fetch()
+        
+        if isinstance(resources, list):
+            result_entries = resources
+        else:
+            result = await process_bundle_entries(resources)
+            result_entries = result.get("entry", [])
+        
+        logger.info(f"Search successful for {type}, found {len(result_entries)} resources")
+        
+        return {
+            "resource_type": type,
+            "count": len(result_entries),
+            "resources": [r.get('id') for r in result_entries[:10]],
+            "status": "Successfully retrieved resources from FHIR server"
+        }
+        
+    except Exception as ex:
+        error_msg = f"Search failed for {type}: {str(ex)}"
+        logger.error(error_msg)
+        return {"error": error_msg}
+
+async def read_impl(type: str, id: str) -> Dict[str, Any]:
+    """Implementation for read"""
+    logger.info(f"Read request: type={type}, id={id}")
+    try:
+        client = await create_fhir_client()
+        
+        if client is None:
+            logger.error("FHIR client not available")
+            return {"error": f"Cannot connect to FHIR server {FHIR_BASE_URL}"}
+        
+        logger.info(f"Searching for {type} with ID {id}")
+        bundle = await client.resources(type).search(_id=id).fetch()
+        logger.info(f"Search completed, got response")
+        
+        if isinstance(bundle, list):
+            if bundle:
+                resource = bundle[0]
+                logger.info(f"Found {type} resource with ID {id}")
+            else:
+                logger.warning(f"{type} {id} not found - empty list")
+                return {"error": f"{type} ID {id} not found in the FHIR server."}
+        else:
+            processed_bundle = await process_bundle_entries(bundle)
+            if processed_bundle.get("entry") and len(processed_bundle["entry"]) > 0:
+                resource = processed_bundle["entry"][0]
+                logger.info(f"Found {type} resource with ID {id}")
+            else:
+                logger.warning(f"{type} {id} not found - empty bundle")
+                return {"error": f"{type} ID {id} not found in the FHIR server."}
+        
+        return {
+            "resource_type": type,
+            "resource_id": resource.get('id'),
+            "status": "Successfully retrieved resource from FHIR server"
+        }
+        
+    except Exception as ex:
+        logger.error(f"Failed to read {type}/{id}: {ex}")
+        return {"error": f"Failed to retrieve {type} {id}: {str(ex)}"}
 
 if __name__ == "__main__":
     main() 
